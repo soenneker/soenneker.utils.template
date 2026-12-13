@@ -65,7 +65,8 @@ public sealed class TemplateUtil : ITemplateUtil
 
         // Build globals once (tokens + partials), then render content into a string,
         // then render the main template with an augmented globals object (no mutation of tokens).
-        ScriptObject baseGlobals = BuildGlobals(tokens, partials);
+        ScriptObject baseGlobals = BuildGlobals(tokens, partials, extraCapacity: 1);
+        int initialCount = baseGlobals.Count;
 
         Scriban.Template contentTemplate =
             await GetTemplate(contentFilePath, "Content template", cancellationToken).NoSync();
@@ -78,10 +79,16 @@ public sealed class TemplateUtil : ITemplateUtil
 
         string renderedContent = await contentTemplate.RenderAsync(contentContext).NoSync();
 
-        // Augment globals with the rendered content
-        var finalGlobals = new ScriptObject(baseGlobals.Count + 1);
-        foreach (KeyValuePair<string, object?> token in baseGlobals)
-            finalGlobals.SetValue(token.Key, token.Value, readOnly: true);
+        // The globals belong to this render. Only rebuild them if the content added
+        // variables that must become read-only before rendering the outer template.
+        ScriptObject finalGlobals = baseGlobals;
+        if (baseGlobals.Count != initialCount)
+        {
+            finalGlobals = new ScriptObject(baseGlobals.Count + 1);
+            foreach (KeyValuePair<string, object?> token in baseGlobals)
+                finalGlobals.SetValue(token.Key, token.Value, readOnly: true);
+        }
+
         finalGlobals.SetValue(contentPlaceholderKey, renderedContent, readOnly: true);
 
         // Render the main template
@@ -89,9 +96,9 @@ public sealed class TemplateUtil : ITemplateUtil
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static ScriptObject BuildGlobals(Dictionary<string, object> tokens, Dictionary<string, string>? partials)
+    private static ScriptObject BuildGlobals(Dictionary<string, object> tokens, Dictionary<string, string>? partials, int extraCapacity = 0)
     {
-        int capacity = tokens.Count + (partials?.Count ?? 0);
+        int capacity = tokens.Count + (partials?.Count ?? 0) + extraCapacity;
         var scriptObject = new ScriptObject(capacity);
 
         foreach (KeyValuePair<string, object> kvp in tokens)

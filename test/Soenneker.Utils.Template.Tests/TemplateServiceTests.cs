@@ -40,5 +40,7 @@ public class TemplateUtilTests : HostedUnitTest
         string result = await _util.RenderWithContent(templatePath, tokens, contentPath, cancellationToken: cancellationToken);
 
         result.Should().Contain("https://example.com");
+        tokens["Body"].Should().Be("<p>This is the HTML body content.</p>");
+        tokens.Count.Should().Be(3);
     }
 }
