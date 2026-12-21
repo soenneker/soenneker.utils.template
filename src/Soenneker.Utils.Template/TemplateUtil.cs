@@ -8,6 +8,7 @@ using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using Scriban;
 using Scriban.Runtime;
+using Scriban.Syntax;
 using Soenneker.Extensions.String;
 using Soenneker.Extensions.Task;
 using Soenneker.Extensions.ValueTask;
@@ -18,6 +19,11 @@ namespace Soenneker.Utils.Template;
 
 public sealed class TemplateUtil : ITemplateUtil
 {
+    private const int _maxRetainedChars = 32 * 1024;
+
+    [ThreadStatic]
+    private static TemplateContext? _idleContext;
+
     private readonly IFileUtil _fileUtil;
     private readonly ILogger<TemplateUtil> _logger;
     private readonly ConcurrentDictionary<string, CachedTemplate> _templateCache = new(StringComparer.Ordinal);
@@ -39,18 +45,11 @@ public sealed class TemplateUtil : ITemplateUtil
             CachedTemplate parsedTemplate =
                 await GetTemplate(templateFilePath, "Template", cancellationToken).NoSync();
 
-            if (parsedTemplate.Literal is { } literal && tokens.Count == 0 && partials is not { Count: > 0 } && !cancellationToken.IsCancellationRequested)
+            if (parsedTemplate.Literal is { } literal && tokens is not null && !cancellationToken.IsCancellationRequested)
                 return literal;
 
-            ScriptObject globals = BuildGlobals(tokens, partials);
-
-            var context = new TemplateContext
-            {
-                CancellationToken = cancellationToken
-            };
-            context.PushGlobal(globals);
-
-            return await parsedTemplate.Template.RenderAsync(context).NoSync();
+            ScriptObject globals = BuildGlobals(tokens!, partials, out bool reusable);
+            return await RenderParsed(parsedTemplate, globals, reusable, cancellationToken).NoSync();
         }
         catch (Exception ex)
         {
@@ -68,25 +67,18 @@ public sealed class TemplateUtil : ITemplateUtil
 
         // Build globals once (tokens + partials), then render content into a string,
         // then render the main template with an augmented globals object (no mutation of tokens).
-        ScriptObject baseGlobals = BuildGlobals(tokens, partials, extraCapacity: 1);
+        ScriptObject baseGlobals = BuildGlobals(tokens, partials, out bool reusable, extraCapacity: 1);
         int initialCount = baseGlobals.Count;
 
         CachedTemplate contentTemplate =
             await GetTemplate(contentFilePath, "Content template", cancellationToken).NoSync();
 
-        var contentContext = new TemplateContext
-        {
-            CancellationToken = cancellationToken
-        };
-        contentContext.PushGlobal(baseGlobals);
+        string renderedContent = await RenderParsed(contentTemplate, baseGlobals, reusable, cancellationToken).NoSync();
 
-        string renderedContent = await contentTemplate.Template.RenderAsync(contentContext).NoSync();
-
-        // The globals belong to this render. Only rebuild them if the content added
-        // variables that must become read-only before rendering the outer template.
         ScriptObject finalGlobals = baseGlobals;
         if (baseGlobals.Count != initialCount)
         {
+            reusable = false;
             finalGlobals = new ScriptObject(baseGlobals.Count + 1);
             foreach (KeyValuePair<string, object?> token in baseGlobals)
                 finalGlobals.SetValue(token.Key, token.Value, readOnly: true);
@@ -95,17 +87,24 @@ public sealed class TemplateUtil : ITemplateUtil
         finalGlobals.SetValue(contentPlaceholderKey, renderedContent, readOnly: true);
 
         // Render the main template
-        return await RenderWithGlobals(templateFilePath, finalGlobals, cancellationToken).NoSync();
+        return await RenderWithGlobals(templateFilePath, finalGlobals, reusable, cancellationToken).NoSync();
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static ScriptObject BuildGlobals(Dictionary<string, object> tokens, Dictionary<string, string>? partials, int extraCapacity = 0)
+    private static ScriptObject BuildGlobals(Dictionary<string, object> tokens, Dictionary<string, string>? partials, out bool reusable, int extraCapacity = 0)
     {
         int capacity = tokens.Count + (partials?.Count ?? 0) + extraCapacity;
         var scriptObject = new ScriptObject(capacity);
 
+        // Objects and callbacks supplied by the host can retain or customize a context.
+        reusable = true;
         foreach (KeyValuePair<string, object> kvp in tokens)
+        {
+            if (kvp.Value is not (null or string or int or bool or long or decimal or double))
+                reusable = false;
+
             scriptObject.SetValue(kvp.Key, kvp.Value, readOnly: true);
+        }
 
         if (partials is { Count: > 0 })
         {
@@ -119,7 +118,7 @@ public sealed class TemplateUtil : ITemplateUtil
         return scriptObject;
     }
 
-    private async ValueTask<string> RenderWithGlobals(string templateFilePath, ScriptObject globals,
+    private async ValueTask<string> RenderWithGlobals(string templateFilePath, ScriptObject globals, bool reusable,
         CancellationToken cancellationToken)
     {
         try
@@ -127,19 +126,41 @@ public sealed class TemplateUtil : ITemplateUtil
             CachedTemplate parsedTemplate =
                 await GetTemplate(templateFilePath, "Template", cancellationToken).NoSync();
 
-            var context = new TemplateContext
-            {
-                CancellationToken = cancellationToken
-            };
-            context.PushGlobal(globals);
-
-            return await parsedTemplate.Template.RenderAsync(context).NoSync();
+            return await RenderParsed(parsedTemplate, globals, reusable, cancellationToken).NoSync();
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to render template: {TemplateFilePath}", templateFilePath);
             throw;
         }
+    }
+
+    private static async ValueTask<string> RenderParsed(CachedTemplate template, ScriptObject globals, bool reusable, CancellationToken cancellationToken)
+    {
+        if (template.Literal is { } literal && !cancellationToken.IsCancellationRequested)
+            return literal;
+
+        // Take the context out of circulation during rendering, including reentrant calls.
+        int thread = Environment.CurrentManagedThreadId;
+        TemplateContext context = reusable && _idleContext is not null ? _idleContext : new TemplateContext();
+        if (reusable)
+            _idleContext = null;
+
+        context.CancellationToken = cancellationToken;
+        int initialCount = globals.Count;
+        context.PushGlobal(globals);
+        string result = await template.Template.RenderAsync(context).NoSync();
+
+        // Scriban supports resetting on the original thread. Discard failed and oversized renders.
+        if (reusable && thread == Environment.CurrentManagedThreadId && globals.Count == initialCount &&
+            context.Output is StringBuilderOutput output && output.Builder.Capacity <= _maxRetainedChars)
+        {
+            context.Reset();
+            context.CancellationToken = default;
+            _idleContext = context;
+        }
+
+        return result;
     }
 
     private async ValueTask<CachedTemplate> GetTemplate(string path, string description,
@@ -159,7 +180,10 @@ public sealed class TemplateUtil : ITemplateUtil
         if (parsed.HasErrors)
             throw new InvalidOperationException($"{description} parse errors: {string.Join(", ", parsed.Messages)}");
 
-        cached = new CachedTemplate(lastModified.Value, parsed, text.Contains('{') ? null : text);
+        string? literal = !text.Contains('{') || parsed.Page.Body.Statements is [ScriptRawStatement raw] && raw.Text.ToString() == text
+            ? text
+            : null;
+        cached = new CachedTemplate(lastModified.Value, parsed, literal);
         _templateCache[cacheKey] = cached;
         return cached;
     }

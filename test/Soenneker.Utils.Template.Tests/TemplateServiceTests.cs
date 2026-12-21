@@ -19,8 +19,48 @@ public class TemplateUtilTests : HostedUnitTest
     }
 
     [Test]
-    public void Default()
+    public async ValueTask Repeated_renders_isolate_globals_and_builtin_state(CancellationToken cancellationToken)
     {
+        string dir = System.IO.Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            string first = System.IO.Path.Combine(dir, "first");
+            string second = System.IO.Path.Combine(dir, "second");
+            string literal = System.IO.Path.Combine(dir, "literal");
+            await System.IO.File.WriteAllTextAsync(first, "{{ date.format = '%Y'; Name }}", cancellationToken);
+            await System.IO.File.WriteAllTextAsync(second, "{{ date.format }}|{{ Name }}", cancellationToken);
+            await System.IO.File.WriteAllTextAsync(literal, "p { color: red; }", cancellationToken);
+
+            string baseline = await _util.Render(second, new(), cancellationToken: cancellationToken);
+            (await _util.Render(first, new() { ["Name"] = "Ada" }, cancellationToken: cancellationToken)).Should().Be("Ada");
+            (await _util.Render(second, new(), cancellationToken: cancellationToken)).Should().Be(baseline);
+            (await _util.Render(literal, new() { ["Name"] = "unused" }, new() { ["Name"] = "partial" }, cancellationToken))
+                .Should().Be("p { color: red; }");
+        }
+        finally
+        {
+            System.IO.Directory.Delete(dir, true);
+        }
+    }
+
+    [Test]
+    public async ValueTask Concurrent_renders_keep_each_callers_values(CancellationToken cancellationToken)
+    {
+        string path = System.IO.Path.GetTempFileName();
+        try
+        {
+            await System.IO.File.WriteAllTextAsync(path, "{{ Name }}", cancellationToken);
+            await Parallel.ForAsync(0, 100, cancellationToken, async (i, ct) =>
+            {
+                string name = $"value-{i}";
+                string result = await _util.Render(path, new() { ["Name"] = name }, cancellationToken: ct);
+                result.Should().Be(name);
+            });
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
     }
 
     [Test]
