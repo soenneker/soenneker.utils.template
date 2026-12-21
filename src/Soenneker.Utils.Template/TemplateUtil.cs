@@ -36,8 +36,11 @@ public sealed class TemplateUtil : ITemplateUtil
 
         try
         {
-            Scriban.Template parsedTemplate =
+            CachedTemplate parsedTemplate =
                 await GetTemplate(templateFilePath, "Template", cancellationToken).NoSync();
+
+            if (parsedTemplate.Literal is { } literal && tokens.Count == 0 && partials is not { Count: > 0 } && !cancellationToken.IsCancellationRequested)
+                return literal;
 
             ScriptObject globals = BuildGlobals(tokens, partials);
 
@@ -47,7 +50,7 @@ public sealed class TemplateUtil : ITemplateUtil
             };
             context.PushGlobal(globals);
 
-            return await parsedTemplate.RenderAsync(context).NoSync();
+            return await parsedTemplate.Template.RenderAsync(context).NoSync();
         }
         catch (Exception ex)
         {
@@ -68,7 +71,7 @@ public sealed class TemplateUtil : ITemplateUtil
         ScriptObject baseGlobals = BuildGlobals(tokens, partials, extraCapacity: 1);
         int initialCount = baseGlobals.Count;
 
-        Scriban.Template contentTemplate =
+        CachedTemplate contentTemplate =
             await GetTemplate(contentFilePath, "Content template", cancellationToken).NoSync();
 
         var contentContext = new TemplateContext
@@ -77,7 +80,7 @@ public sealed class TemplateUtil : ITemplateUtil
         };
         contentContext.PushGlobal(baseGlobals);
 
-        string renderedContent = await contentTemplate.RenderAsync(contentContext).NoSync();
+        string renderedContent = await contentTemplate.Template.RenderAsync(contentContext).NoSync();
 
         // The globals belong to this render. Only rebuild them if the content added
         // variables that must become read-only before rendering the outer template.
@@ -121,7 +124,7 @@ public sealed class TemplateUtil : ITemplateUtil
     {
         try
         {
-            Scriban.Template parsedTemplate =
+            CachedTemplate parsedTemplate =
                 await GetTemplate(templateFilePath, "Template", cancellationToken).NoSync();
 
             var context = new TemplateContext
@@ -130,7 +133,7 @@ public sealed class TemplateUtil : ITemplateUtil
             };
             context.PushGlobal(globals);
 
-            return await parsedTemplate.RenderAsync(context).NoSync();
+            return await parsedTemplate.Template.RenderAsync(context).NoSync();
         }
         catch (Exception ex)
         {
@@ -139,7 +142,7 @@ public sealed class TemplateUtil : ITemplateUtil
         }
     }
 
-    private async ValueTask<Scriban.Template> GetTemplate(string path, string description,
+    private async ValueTask<CachedTemplate> GetTemplate(string path, string description,
         CancellationToken cancellationToken)
     {
         DateTimeOffset? lastModified = await _fileUtil.GetLastModified(path, cancellationToken).NoSync();
@@ -149,14 +152,15 @@ public sealed class TemplateUtil : ITemplateUtil
         string cacheKey = Path.GetFullPath(path);
         if (_templateCache.TryGetValue(cacheKey, out CachedTemplate cached) &&
             cached.LastModified == lastModified.Value)
-            return cached.Template;
+            return cached;
 
         string text = await _fileUtil.Read(path, true, cancellationToken).NoSync();
         Scriban.Template parsed = Scriban.Template.Parse(text);
         if (parsed.HasErrors)
             throw new InvalidOperationException($"{description} parse errors: {string.Join(", ", parsed.Messages)}");
 
-        _templateCache[cacheKey] = new CachedTemplate(lastModified.Value, parsed);
-        return parsed;
+        cached = new CachedTemplate(lastModified.Value, parsed, text.Contains('{') ? null : text);
+        _templateCache[cacheKey] = cached;
+        return cached;
     }
 }

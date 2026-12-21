@@ -43,4 +43,22 @@ public class TemplateUtilTests : HostedUnitTest
         tokens["Body"].Should().Be("<p>This is the HTML body content.</p>");
         tokens.Count.Should().Be(3);
     }
+
+    [Test]
+    public async ValueTask Literal_cache_observes_file_changes(CancellationToken cancellationToken)
+    {
+        string path = System.IO.Path.GetTempFileName();
+        try
+        {
+            await System.IO.File.WriteAllTextAsync(path, "Hello", cancellationToken);
+            System.IO.File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddDays(-1));
+            (await _util.Render(path, new(), cancellationToken: cancellationToken)).Should().Be("Hello");
+            await System.IO.File.WriteAllTextAsync(path, "{{ 2 + 3 }}", cancellationToken);
+            (await _util.Render(path, new(), cancellationToken: cancellationToken)).Should().Be("5");
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
+    }
 }
