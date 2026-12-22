@@ -140,6 +140,9 @@ public sealed class TemplateUtil : ITemplateUtil
         if (template.Literal is { } literal && !cancellationToken.IsCancellationRequested)
             return literal;
 
+        if (reusable && !cancellationToken.IsCancellationRequested && TryRenderStrings(template.Template, globals) is { } resultText)
+            return resultText;
+
         // Take the context out of circulation during rendering, including reentrant calls.
         int thread = Environment.CurrentManagedThreadId;
         TemplateContext context = reusable && _idleContext is not null ? _idleContext : new TemplateContext();
@@ -163,6 +166,61 @@ public sealed class TemplateUtil : ITemplateUtil
         return result;
     }
 
+    // Only literal text and simple global string substitutions can bypass the interpreter.
+    // Leave indentation, missing variables, builtins and all executable expressions to Scriban.
+    private static string? TryRenderStrings(Scriban.Template template, ScriptObject globals)
+    {
+        var statements = template.Page?.Body?.Statements;
+        if (statements is null || statements.Count < 3)
+            return null;
+
+        int length = 0;
+        for (int i = 0; i < statements.Count; i++)
+        {
+            switch (statements[i])
+            {
+                case ScriptRawStatement raw:
+                    length = checked(length + raw.Text.Length);
+                    break;
+                case ScriptEscapeStatement { IsEntering: true, EscapeCount: 0 } when
+                    i + 2 < statements.Count &&
+                    statements[i + 1] is ScriptExpressionStatement { Expression: ScriptVariableGlobal variable } &&
+                    statements[i + 2] is ScriptEscapeStatement { IsClosing: true, EscapeCount: 0 }:
+                    if (globals[variable.Name] is not string value || value.AsSpan().ContainsAny('\r', '\n'))
+                        return null;
+
+                    if (statements.Count == 3)
+                        return value;
+
+                    length = checked(length + value.Length);
+                    i += 2;
+                    break;
+                default:
+                    return null;
+            }
+        }
+
+        return string.Create(length, (statements, globals), static (destination, state) =>
+        {
+            for (int i = 0; i < state.statements.Count; i++)
+            {
+                ReadOnlySpan<char> text;
+                if (state.statements[i] is ScriptRawStatement raw)
+                    text = raw.Text.FullText.AsSpan(raw.Text.Index, raw.Text.Length);
+                else
+                {
+                    var expression = (ScriptExpressionStatement)state.statements[i + 1];
+                    var variable = (ScriptVariableGlobal)expression.Expression!;
+                    text = ((string)state.globals[variable.Name]!).AsSpan();
+                    i += 2;
+                }
+
+                text.CopyTo(destination);
+                destination = destination[text.Length..];
+            }
+        });
+    }
+
     private async ValueTask<CachedTemplate> GetTemplate(string path, string description,
         CancellationToken cancellationToken)
     {
@@ -180,7 +238,7 @@ public sealed class TemplateUtil : ITemplateUtil
         if (parsed.HasErrors)
             throw new InvalidOperationException($"{description} parse errors: {string.Join(", ", parsed.Messages)}");
 
-        string? literal = !text.Contains('{') || parsed.Page.Body.Statements is [ScriptRawStatement raw] && raw.Text.ToString() == text
+        string? literal = !text.Contains('{') || parsed.Page?.Body?.Statements is [ScriptRawStatement raw] && raw.Text.ToString() == text
             ? text
             : null;
         cached = new CachedTemplate(lastModified.Value, parsed, literal);

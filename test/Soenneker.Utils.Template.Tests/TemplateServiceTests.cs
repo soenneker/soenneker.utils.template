@@ -19,6 +19,34 @@ public class TemplateUtilTests : HostedUnitTest
     }
 
     [Test]
+    public async ValueTask String_substitutions_follow_scriban_whitespace_and_fallback_rules(CancellationToken cancellationToken)
+    {
+        string path = System.IO.Path.GetTempFileName();
+        try
+        {
+            const string source = "Hello {{ Name }}! {{- Extra -}} \n  {{ Name }}{{ Name }}";
+            await System.IO.File.WriteAllTextAsync(path, source, cancellationToken);
+            Scriban.Template parsed = Scriban.Template.Parse(source);
+            foreach (object name in new object[] { "Ada", "", "a\nb", 42, "{{ untouched }}" })
+            {
+                var tokens = new Dictionary<string, object> { ["Name"] = name };
+                var partials = new Dictionary<string, string> { ["Extra"] = "x" };
+                var globals = new Scriban.Runtime.ScriptObject();
+                globals.SetValue("Name", name, true);
+                globals.SetValue("Extra", "x", true);
+                var context = new Scriban.TemplateContext();
+                context.PushGlobal(globals);
+                string expected = await parsed.RenderAsync(context);
+                (await _util.Render(path, tokens, partials, cancellationToken)).Should().Be(expected);
+            }
+        }
+        finally
+        {
+            System.IO.File.Delete(path);
+        }
+    }
+
+    [Test]
     public async ValueTask Repeated_renders_isolate_globals_and_builtin_state(CancellationToken cancellationToken)
     {
         string dir = System.IO.Directory.CreateTempSubdirectory().FullName;
