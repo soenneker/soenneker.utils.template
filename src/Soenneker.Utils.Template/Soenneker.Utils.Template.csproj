@@ -47,6 +47,6 @@
 
     <ItemGroup>
         <PackageReference Include="Scriban" Version="7.7.0" />
-        <PackageReference Include="Soenneker.Utils.File" Version="11.0.2410" />
+        <PackageReference Include="Soenneker.Utils.File" Version="11.0.2412" />
     </ItemGroup>
 </Project>
