@@ -1,3 +1,4 @@
+using Soenneker.Utils.File.Abstract;
 using AwesomeAssertions;
 using Soenneker.Tests.HostedUnit;
 using Soenneker.Utils.Template.Abstract;
@@ -25,7 +26,7 @@ public class TemplateUtilTests : HostedUnitTest
         try
         {
             const string source = "Hello {{ Name }}! {{- Extra -}} \n  {{ Name }}{{ Name }}";
-            await System.IO.File.WriteAllTextAsync(path, source, cancellationToken);
+            await Resolve<IFileUtil>(true).Write(path, source, cancellationToken: cancellationToken);
             Scriban.Template parsed = Scriban.Template.Parse(source);
             foreach (object name in new object[] { "Ada", "", "a\nb", 42, "{{ untouched }}" })
             {
@@ -42,7 +43,7 @@ public class TemplateUtilTests : HostedUnitTest
         }
         finally
         {
-            System.IO.File.Delete(path);
+            await Resolve<IFileUtil>(true).Delete(path);
         }
     }
 
@@ -55,9 +56,9 @@ public class TemplateUtilTests : HostedUnitTest
             string first = System.IO.Path.Combine(dir, "first");
             string second = System.IO.Path.Combine(dir, "second");
             string literal = System.IO.Path.Combine(dir, "literal");
-            await System.IO.File.WriteAllTextAsync(first, "{{ date.format = '%Y'; Name }}", cancellationToken);
-            await System.IO.File.WriteAllTextAsync(second, "{{ date.format }}|{{ Name }}", cancellationToken);
-            await System.IO.File.WriteAllTextAsync(literal, "p { color: red; }", cancellationToken);
+            await Resolve<IFileUtil>(true).Write(first, "{{ date.format = '%Y'; Name }}", cancellationToken: cancellationToken);
+            await Resolve<IFileUtil>(true).Write(second, "{{ date.format }}|{{ Name }}", cancellationToken: cancellationToken);
+            await Resolve<IFileUtil>(true).Write(literal, "p { color: red; }", cancellationToken: cancellationToken);
 
             string baseline = await _util.Render(second, new(), cancellationToken: cancellationToken);
             (await _util.Render(first, new() { ["Name"] = "Ada" }, cancellationToken: cancellationToken)).Should().Be("Ada");
@@ -77,7 +78,7 @@ public class TemplateUtilTests : HostedUnitTest
         string path = System.IO.Path.GetTempFileName();
         try
         {
-            await System.IO.File.WriteAllTextAsync(path, "{{ Name }}", cancellationToken);
+            await Resolve<IFileUtil>(true).Write(path, "{{ Name }}", cancellationToken: cancellationToken);
             await Parallel.ForAsync(0, 100, cancellationToken, async (i, ct) =>
             {
                 string name = $"value-{i}";
@@ -87,7 +88,7 @@ public class TemplateUtilTests : HostedUnitTest
         }
         finally
         {
-            System.IO.File.Delete(path);
+            await Resolve<IFileUtil>(true).Delete(path);
         }
     }
 
@@ -118,15 +119,15 @@ public class TemplateUtilTests : HostedUnitTest
         string path = System.IO.Path.GetTempFileName();
         try
         {
-            await System.IO.File.WriteAllTextAsync(path, "Hello", cancellationToken);
+            await Resolve<IFileUtil>(true).Write(path, "Hello", cancellationToken: cancellationToken);
             System.IO.File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddDays(-1));
             (await _util.Render(path, new(), cancellationToken: cancellationToken)).Should().Be("Hello");
-            await System.IO.File.WriteAllTextAsync(path, "{{ 2 + 3 }}", cancellationToken);
+            await Resolve<IFileUtil>(true).Write(path, "{{ 2 + 3 }}", cancellationToken: cancellationToken);
             (await _util.Render(path, new(), cancellationToken: cancellationToken)).Should().Be("5");
         }
         finally
         {
-            System.IO.File.Delete(path);
+            await Resolve<IFileUtil>(true).Delete(path);
         }
     }
 }
